@@ -1,0 +1,103 @@
+# pngio from a bare clone as a user C module of stock MicroPython's unix port:
+# the round-trip test, Pillow both ways (it reads what pngio wrote; pngio reads
+# what it wrote), and the size guards on a 32-bit build with 64-bit ints. The
+# LVGL decoder isn't built here: that takes a build with LVGL in it, which is
+# tested with the firmware builds in omnipython-builds.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A new push to a pull request cancels the run it supersedes. A push to main is
+# never cancelled: each one keeps its own record.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  MPY_TAG: v1.29.0
+
+jobs:
+  style:
+    uses: PyDevices/.github/.github/workflows/reusable-style-check.yml@publishing-v38
+
+  unix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: pngio
+          # The build stamps the module with `git describe`.
+          fetch-depth: 0
+
+      - name: Install the unix port's build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev pkg-config
+
+      - name: MicroPython ${{ env.MPY_TAG }} and its mpy-cross
+        run: |
+          git clone --depth 1 --branch "$MPY_TAG" https://github.com/micropython/micropython.git mpy
+          make -C mpy/mpy-cross -j4
+          make -C mpy/ports/unix submodules
+
+      - name: Build the unix port with pngio
+        run: make -C mpy/ports/unix -j4 USER_C_MODULES="$GITHUB_WORKSPACE/pngio"
+
+      - name: Round trips, formats, sizes and errors
+        run: |
+          mkdir -p pngout
+          mpy/ports/unix/build-standard/micropython -X heapsize=32M pngio/tests/test_pngio.py --out pngout
+
+      - name: Pillow reads pngio's files, and pngio reads Pillow's
+        run: |
+          python3 -m pip install numpy pillow
+          python3 pngio/tests/check_pngio_pillow.py mpy/ports/unix/build-standard/micropython pngout
+
+      - name: The LVGL-less contract (must print SKIP)
+        run: |
+          mpy/ports/unix/build-standard/micropython pngio/tests/test_pngio_lvgl.py | tee lvgl.out
+          grep -q 'register_lvgl_decoder() -> RuntimeError' lvgl.out
+          grep -q 'lvgl_decoders() == ()' lvgl.out
+          grep -q '^SKIP' lvgl.out
+
+  # A 32-bit build whose ints are 64 bits wide, MicroPython's nan-boxed variant: the one
+  # build where an x, y or stride can outgrow size_t, so the size guards are tested here.
+  unix-nanbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: pngio
+          fetch-depth: 0
+
+      - name: Install the unix port's build dependencies and a 32-bit x86 compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev pkg-config gcc-i686-linux-gnu
+
+      - name: MicroPython ${{ env.MPY_TAG }} and its mpy-cross
+        run: |
+          git clone --depth 1 --branch "$MPY_TAG" https://github.com/micropython/micropython.git mpy
+          make -C mpy/mpy-cross -j4
+          make -C mpy/ports/unix submodules VARIANT=nanbox
+
+      - name: Build the nanbox variant for 32-bit x86 with pngio
+        run: |
+          make -C mpy/ports/unix -j4 VARIANT=nanbox CROSS_COMPILE=i686-linux-gnu- \
+            MICROPY_PY_FFI=0 MICROPY_PY_BTREE=0 MICROPY_PY_SSL=0 MICROPY_USE_READLINE=0 \
+            BUILD="$GITHUB_WORKSPACE/build-nanbox" USER_C_MODULES="$GITHUB_WORKSPACE/pngio"
+          file build-nanbox/micropython | grep -q 'ELF 32-bit'
+
+      - name: Round trips, sizes and errors with a 32-bit size_t and 64-bit ints
+        run: |
+          mkdir -p pngout
+          ./build-nanbox/micropython -X heapsize=32M pngio/tests/test_pngio.py --out pngout
