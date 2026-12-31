@@ -33,7 +33,7 @@ Skips (exit 0, prints SKIP) when `import lvgl` fails: before skipping it checks
 that pngio.register_lvgl_decoder() raises RuntimeError naming the missing build
 and pngio.lvgl_decoders() returns ().
 
-    builds/unix/standard/micropython modules/pngio/tests/test_pngio_lvgl.py
+    micropython tests/test_pngio_lvgl.py
 """
 import sys
 

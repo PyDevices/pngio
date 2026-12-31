@@ -8,16 +8,15 @@ Draws a few coloured stripes into an RGB565 buffer, compresses them with
 file with ``pngio.PngDecoder`` and checks that every pixel came back
 exactly, since PNG, unlike JPEG, loses nothing.
 
-Needs: a MicroPython firmware built with pngio (``--modules pngio`` or
-``all``). On CPython, omnipython-desktop's ``pngio`` gives the same API
-over Pillow.
+Needs: a MicroPython firmware built with pngio, or ``pngio.mpy`` on a stock
+one. On CPython, omnipython-desktop's ``pngio`` gives the same API over Pillow.
 
 Run it:
 
     mpremote run pngio_simpletest.py
     mpremote cp :stripes.png .
 
-Tested on: the MicroPython unix port, built with ``--modules all``, and
+Tested on: the MicroPython unix port, with pngio built in, and
 CPython with omnipython-desktop on Linux and Windows.
 """
 
