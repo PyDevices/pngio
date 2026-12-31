@@ -1,26 +1,47 @@
-# pngio — PNG encode and decode
+![Four stripes, red, green, blue and white](assets/stripes.png)
 
-`import pngio` turns an RGB565 framebuffer into a PNG and back. It compresses
-for real: a 480x270 screen of flat panels encodes to about 3 KB, not the
-389 KB of an uncompressed one, in a couple of milliseconds on a desktop.
+# pngio
+
+pngio is the part of OmniPython that turns an RGB565 framebuffer into a PNG and
+back, on MicroPython-compatible boards, CircuitPython-compatible boards and
+CPython.
+
+OmniPython firmware has pngio built in. On stock MicroPython 1.29:
+
+```python
+import omip
+omip.install("pngio")
+```
+
+`omip` installs the native `.mpy` that fits your board. Run
+`mip.install("github:PyDevices/omnipython/lib/omip.py")` once to put it on the
+board. Plain `mip` can't choose a native file. On a desktop,
+`pip install omnipython-desktop` gives the same API over Pillow.
 
 ```python
 import pngio
-png = pngio.PngEncoder().encode(fb, 480, 270)       # bytes
 
-d = pngio.PngDecoder()
-w, h = d.open("logo.png")                           # or bytes, or a stream
-d.decode(fb, 10, 10, stride=480)                    # RGB565 into fb at (10, 10)
+# Four 30-pixel stripes: red, green, blue and white in RGB565.
+row = b"\x00\xf8" * 30 + b"\xe0\x07" * 30 + b"\x1f\x00" * 30 + b"\xff\xff" * 30
+png = pngio.PngEncoder().encode(row * 80, 120, 80)
+with open("stripes.png", "wb") as f:
+    f.write(png)
+print(len(png), "bytes, size %dx%d" % pngio.PngDecoder().open("stripes.png"))
 ```
 
-The same code runs on every runtime. On MicroPython it's this C module, on
-every port (`--modules all` has it). On CPython, `pngio.py` in
-omnipython-desktop gives the same API over Pillow, so `pip install pillow` is
-all a desktop needs. On stock MicroPython 1.29 and later, `pngio.mpy` is a
-native module built from the same C, one file per CPU family: copy the one
-for your board onto it as `/lib/pngio.mpy` ([below](#a-native-mpy-for-stock-micropython)).
+```text
+665 bytes, size 120x80
+```
 
-[`examples/pngio_simpletest.py`](examples/pngio_simpletest.py) saves a picture as a PNG, loads it back, and checks every pixel.
+`stripes.png` is the picture at the top of this page. Pillow's compressor on a
+desktop gives a different number of bytes for the same picture.
+
+[API](#api) · [Examples](examples/) · [Roadmap](ROADMAP.md)
+
+It compresses for real: a 480x270 screen of flat panels encodes to under 5 KB,
+not the 389 KB of an uncompressed one, in a few milliseconds on a desktop.
+[`examples/pngio_simpletest.py`](examples/pngio_simpletest.py) saves a picture
+as a PNG, loads it back, and checks every pixel.
 
 ## API
 
@@ -125,34 +146,62 @@ uzlib, so it holds two rows and a 32 KB window rather than the whole image.
 
 ## A native .mpy for stock MicroPython
 
-[`natmod/`](natmod) builds `pngio.mpy` from this module's C, with its own copy
-of MicroPython's uzlib inflate, so `decode()` works whether the firmware has
-`deflate` or not. Build it against the MicroPython release the board runs,
-since a native file's format is tied to it:
+[`natmod/`](natmod) builds `pngio.mpy` from this repository's C, with its own
+copy of MicroPython's uzlib inflate, so `decode()` works whether the firmware
+has `deflate` or not. It uses the
+[native module build kit](https://github.com/PyDevices/micropython-natmod),
+which the first build clones into `natmod/` (set `NATMOD_DIR` to use your own
+checkout). Point `MPY_DIR` at a checkout of the MicroPython release the board
+runs, with `mpy-cross` built, since a native file's format is tied to it:
 
 ```bash
-make -C modules/pngio/natmod MPY_DIR=/path/to/micropython ARCH=xtensawin
+git clone --branch v1.29.0 https://github.com/micropython/micropython
+make -C micropython/mpy-cross
+make -C natmod MPY_DIR="$PWD/micropython" ARCH=xtensawin
 ```
+
+Copy `natmod/pngio.mpy` onto the board as `/lib/pngio.mpy`.
 
 | `ARCH` | Chips | Size |
 |---|---|---|
-| `xtensawin` | ESP32, ESP32-S3 | 9.5 KB |
-| `rv32imc` | ESP32-C3, ESP32-C6, ESP32-P4 | 11.0 KB |
-| `armv6m` | RP2040 | 9.9 KB |
-| `armv7emsp` | RP2350, STM32 | 8.9 KB |
-| `x64` | the unix port on a PC | 12.2 KB |
+| `xtensawin` | ESP32, ESP32-S3 | 11.9 KB |
+| `rv32imc` | ESP32-C3, ESP32-C6, ESP32-P4 | 13.5 KB |
+| `armv6m` | RP2040 | 12.1 KB |
+| `armv7emsp` | RP2350, STM32 | 11.1 KB |
+| `x64` | the unix port on a PC | 14.8 KB |
 
 The released `xtensawin` file uses zero-overhead loop instructions that the
 ESP32-S2 lacks.
 
-It needs that architecture's GCC on `PATH`, and pyelftools: Espressif's
-`xtensa-esp-elf` for `xtensawin`, and `riscv64-unknown-elf-gcc` with picolibc
-for `rv32imc`. CI builds all five.
+The build needs pyelftools and `ar` in the Python that Make runs, and that
+architecture's GCC on `PATH`: Espressif's `xtensa-esp-elf` for `xtensawin`,
+`riscv64-unknown-elf-gcc` with picolibc for `rv32imc`, and `arm-none-eabi-gcc`
+with newlib for `armv6m` and `armv7emsp`.
 
 On MicroPython a package folder, or a `.py`, wins over a `.mpy` of the same
 name in the same folder, so remove any other `pngio` from that folder.
 
-When you publish a `pngio-vX.Y.Z` release, untick **Set as latest**.
+## Build it into firmware
+
+pngio is a MicroPython user C module, and this repository is its folder. Clone
+it, then name it in `USER_C_MODULES`:
+
+```bash
+make -C micropython/ports/unix submodules
+make -C micropython/ports/unix USER_C_MODULES="$PWD/pngio"
+```
+
+The ports that build with CMake, such as `rp2` and `esp32`, take the same
+setting:
+
+```bash
+make -C micropython/ports/rp2 submodules
+make -C micropython/ports/rp2 USER_C_MODULES="$PWD/pngio"
+```
+
+To have pngio be LVGL's PNG decoder, name the `ports/micropython` folder of
+[omnipython-lvgl](https://github.com/PyDevices/omnipython-lvgl) in
+`USER_C_MODULES` as well.
 
 ## Tests
 
@@ -164,10 +213,12 @@ it supports, with Pillow's own filters and dynamic Huffman blocks.
 [`tests/test_pngio_lvgl.py`](tests/test_pngio_lvgl.py) checks LVGL registration after `lv.init()` alone,
 pixel rendering across RGB, RGBA, greyscale, greyscale+alpha, palette, `tRNS`
 and Adam7 PNGs from memory and files, corrupt-file handling, and `lv.deinit()` /
-`lv.init()` cycles.
+`lv.init()` cycles. It prints `SKIP` on a build without LVGL.
 
 ```bash
-builds/unix/standard/micropython -X heapsize=32M modules/pngio/tests/test_pngio.py --out /tmp/png
-python modules/pngio/tests/check_pngio_pillow.py builds/unix/standard/micropython /tmp/png
-builds/unix/standard/micropython modules/pngio/tests/test_pngio_lvgl.py
+micropython -X heapsize=32M tests/test_pngio.py --out /tmp/png
+python tests/check_pngio_pillow.py micropython /tmp/png
+micropython tests/test_pngio_lvgl.py
 ```
+
+OmniPython is made by [PyDevices](https://pydevices.com).

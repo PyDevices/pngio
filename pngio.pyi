@@ -7,7 +7,7 @@
 and `PngDecoder` reads one back into RGB565, and its transparency into a byte
 a pixel if you ask, a row at a time, so a decode holds two rows and a 32 KB
 window rather than the whole image. A 480x270 screen of flat panels encodes to
-about 3 KB.
+under 5 KB.
 
 The same code runs on every MicroPython port. On CPython, the `pngio` module
 in the desktop package gives the same API over Pillow.
