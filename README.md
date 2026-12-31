@@ -18,6 +18,9 @@ omip.install("pngio")
 board. Plain `mip` can't choose a native file. On a desktop,
 `pip install omnipython-desktop` gives the same API over Pillow.
 
+See [pngio in the native module catalogue](https://pydevices.github.io/native-modules/#pngio)
+for the boards and platforms it has been tested on.
+
 ```python
 import pngio
 
