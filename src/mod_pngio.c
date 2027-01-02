@@ -145,7 +145,7 @@ MP_DEFINE_CONST_OBJ_TYPE(
 
 typedef struct {
     mp_obj_base_t base;
-    mp_obj_t source;        // pending PNG, or MP_OBJ_SENTINEL during argument validation
+    mp_obj_t source;        // pending PNG, or MP_OBJ_SENTINEL during decode setup
     pngio_info_t info;
     uint8_t *window;
     bool reuse_window;
@@ -266,6 +266,19 @@ static const char *pngio_inflate_finish(pngio_inflate_t *z) {
     return "PNG image data runs on past the image";
 }
 
+static mp_int_t pngio_decode_int(mp_obj_t obj) {
+    #if MICROPY_ENABLE_DYNRUNTIME
+    // The native ABI's direct integer conversion truncates. MP_ARG_INT
+    // uses the interpreter's checked conversion, including __int__.
+    const mp_arg_t arg = { .flags = MP_ARG_INT };
+    mp_arg_val_t value;
+    mp_arg_parse_all(1, &obj, (mp_map_t *)&mp_const_empty_map, 1, &arg, &value);
+    return value.u_int;
+    #else
+    return mp_obj_get_int(obj);
+    #endif
+}
+
 // Intersect one image axis with the target before narrowing the offset or
 // negating it. On some ports mp_int_t is wider than size_t.
 static uint32_t pngio_clip_axis(mp_int_t offset, uint32_t length, size_t limit, uint32_t *src, size_t *dst) {
@@ -314,17 +327,26 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
     #else
     const pngio_info_t snapshot = self->info;
     const pngio_info_t *info = &snapshot;
+    const size_t line = 1 + info->rowbytes;
     self->source = MP_OBJ_SENTINEL;
-    // Allow retry after invalid arguments if a callback did not open another image.
+    // Keep the claim through validation and allocation so either can be retried.
+    pngio_inflate_t *volatile inflater = NULL;
+    uint8_t *volatile scanlines = NULL;
     nlr_buf_t nlr;
     if (nlr_push(&nlr) != 0) {
+        if (scanlines != NULL) {
+            m_del(uint8_t, scanlines, 2 * line);
+        }
+        if (inflater != NULL) {
+            m_del_obj(pngio_inflate_t, inflater);
+        }
         if (self->source == MP_OBJ_SENTINEL) {
             self->source = source;
         }
         nlr_raise(MP_OBJ_FROM_PTR(nlr.ret_val));
     }
-    const mp_int_t x = mp_obj_get_int(a[ARG_x].u_obj), y = mp_obj_get_int(a[ARG_y].u_obj);
-    const mp_int_t stride_arg = a[ARG_stride].u_obj == mp_const_none ? (mp_int_t)info->width : mp_obj_get_int(a[ARG_stride].u_obj);
+    const mp_int_t x = pngio_decode_int(a[ARG_x].u_obj), y = pngio_decode_int(a[ARG_y].u_obj);
+    const mp_int_t stride_arg = a[ARG_stride].u_obj == mp_const_none ? (mp_int_t)info->width : pngio_decode_int(a[ARG_stride].u_obj);
     if (stride_arg < 1 || (unsigned long long)stride_arg > SIZE_MAX / 2) {
         mp_raise_ValueError(MP_ERROR_TEXT("stride is out of range"));
     }
@@ -357,12 +379,9 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
     }
     mp_buffer_info_t src;
     mp_get_buffer_raise(source, &src, MP_BUFFER_READ);
-    nlr_pop();
-    if (self->source == MP_OBJ_SENTINEL) {
-        self->source = MP_OBJ_NULL;
-    }
 
     pngio_inflate_t *z = m_new_obj(pngio_inflate_t);
+    inflater = z;
     memset(z, 0, sizeof(*z));
     z->png = src.buf;
     z->len = src.len;
@@ -383,14 +402,21 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
         why = "PNG image data has no zlib header";
     }
     #endif
+    uint8_t *rows = NULL, *window = NULL;
     if (why == NULL) {
-        const size_t line = 1 + info->rowbytes;
-        uint8_t *rows = m_new(uint8_t, 2 * line);
-        uint8_t *window = self->window;
+        rows = m_new(uint8_t, 2 * line);
+        scanlines = rows;
+        window = self->window;
         self->window = NULL;
         if (window == NULL) {
             window = m_new(uint8_t, PNGIO_WINDOW_SIZE);
         }
+    }
+    nlr_pop();
+    if (self->source == MP_OBJ_SENTINEL) {
+        self->source = MP_OBJ_NULL;
+    }
+    if (why == NULL) {
         uint8_t *cur = rows, *prev = rows + line;
         memset(prev, 0, line);
         // A malformed stream can reference unwritten history in uzlib.
