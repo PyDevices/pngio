@@ -145,16 +145,23 @@ MP_DEFINE_CONST_OBJ_TYPE(
 
 typedef struct {
     mp_obj_base_t base;
-    mp_obj_t source;        // the PNG's bytes, held until decode()
+    mp_obj_t source;        // pending PNG, or MP_OBJ_SENTINEL during decode setup
     pngio_info_t info;
-    bool opened;
+    uint8_t *window;
+    bool reuse_window;
 } pngio_decoder_obj_t;
 
 static mp_obj_t pngio_decoder_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *all_args) {
-    mp_arg_check_num(n_args, n_kw, 0, 0, false);
+    enum { ARG_reuse_window };
+    PNGIO_ARG_TABLE mp_arg_t allowed[] = {
+        { MP_QSTR_reuse_window, MP_ARG_KW_ONLY | MP_ARG_BOOL, { .u_bool = false } },
+    };
+    mp_arg_val_t a[MP_ARRAY_SIZE(allowed)];
+    mp_arg_parse_all_kw_array(n_args, n_kw, all_args, MP_ARRAY_SIZE(allowed), allowed, a);
     pngio_decoder_obj_t *self = mp_obj_malloc(pngio_decoder_obj_t, type);
-    self->source = mp_const_none;
-    self->opened = false;
+    self->source = MP_OBJ_NULL;
+    self->window = NULL;
+    self->reuse_window = a[ARG_reuse_window].u_bool;
     return MP_OBJ_FROM_PTR(self);
 }
 
@@ -177,7 +184,7 @@ static mp_obj_t pngio_read_all(mp_obj_t src) {
 // open(source) -> (width, height): bytes-like, a path, or a binary stream
 static mp_obj_t pngio_decoder_open(mp_obj_t self_in, mp_obj_t source) {
     pngio_decoder_obj_t *self = MP_OBJ_TO_PTR(self_in);
-    self->opened = false;
+    self->source = MP_OBJ_NULL;
     mp_buffer_info_t b;
     // A str has the buffer protocol too, so test for a path first.
     if (mp_obj_is_str(source) || !mp_get_buffer(source, &b, MP_BUFFER_READ)) {
@@ -189,13 +196,14 @@ static mp_obj_t pngio_decoder_open(mp_obj_t self_in, mp_obj_t source) {
         mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("pngio: %s"), why);
     }
     self->source = source;
-    self->opened = true;
     mp_obj_t wh[2] = { MP_OBJ_NEW_SMALL_INT(self->info.width), MP_OBJ_NEW_SMALL_INT(self->info.height) };
     return mp_obj_new_tuple(2, wh);
 }
 static MP_DEFINE_CONST_FUN_OBJ_2(pngio_decoder_open_obj, pngio_decoder_open);
 
 #if MICROPY_PY_DEFLATE
+#define PNGIO_WINDOW_SIZE 32768
+
 // The decompressor and where it is in the PNG's chunks, together: uzlib hands
 // its source callback only source_read_data, and the callback has to move
 // the decompressor's source on to the next IDAT.
@@ -257,6 +265,40 @@ static const char *pngio_inflate_finish(pngio_inflate_t *z) {
     }
     return "PNG image data runs on past the image";
 }
+
+static mp_int_t pngio_decode_int(mp_obj_t obj) {
+    #if MICROPY_ENABLE_DYNRUNTIME
+    // The native ABI's direct integer conversion truncates. MP_ARG_INT
+    // uses the interpreter's checked conversion, including __int__.
+    const mp_arg_t arg = { .flags = MP_ARG_INT };
+    mp_arg_val_t value;
+    mp_arg_parse_all(1, &obj, (mp_map_t *)&mp_const_empty_map, 1, &arg, &value);
+    return value.u_int;
+    #else
+    return mp_obj_get_int(obj);
+    #endif
+}
+
+// Intersect one image axis with the target before narrowing the offset or
+// negating it. On some ports mp_int_t is wider than size_t.
+static uint32_t pngio_clip_axis(mp_int_t offset, uint32_t length, size_t limit, uint32_t *src, size_t *dst) {
+    *src = 0;
+    *dst = 0;
+    if (offset < 0) {
+        if (offset <= -(mp_int_t)length) {
+            return 0;
+        }
+        *src = (uint32_t)-offset;
+    } else {
+        if ((unsigned long long)offset >= limit) {
+            return 0;
+        }
+        *dst = (size_t)offset;
+    }
+    const size_t available = limit - *dst;
+    const uint32_t remaining = length - *src;
+    return available < remaining ? (uint32_t)available : remaining;
+}
 #endif
 
 // decode(target, x=0, y=0, *, stride=None, alpha=None): native-order RGB565
@@ -266,46 +308,64 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
     PNGIO_ARG_TABLE mp_arg_t allowed[] = {
         { MP_QSTR_self, MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = MP_OBJ_NULL } },
         { MP_QSTR_target, MP_ARG_REQUIRED | MP_ARG_OBJ, { .u_obj = MP_OBJ_NULL } },
-        { MP_QSTR_x, MP_ARG_INT, { .u_int = 0 } },
-        { MP_QSTR_y, MP_ARG_INT, { .u_int = 0 } },
+        { MP_QSTR_x, MP_ARG_OBJ, { .u_rom_obj = MP_ROM_INT(0) } },
+        { MP_QSTR_y, MP_ARG_OBJ, { .u_rom_obj = MP_ROM_INT(0) } },
         { MP_QSTR_stride, MP_ARG_KW_ONLY | MP_ARG_OBJ, { .u_rom_obj = MP_ROM_NONE } },
         { MP_QSTR_alpha, MP_ARG_KW_ONLY | MP_ARG_OBJ, { .u_rom_obj = MP_ROM_NONE } },
     };
     mp_arg_val_t a[MP_ARRAY_SIZE(allowed)];
     mp_arg_parse_all(n_args, pos, kw, MP_ARRAY_SIZE(allowed), allowed, a);
     pngio_decoder_obj_t *self = MP_OBJ_TO_PTR(a[ARG_self].u_obj);
-    if (!self->opened) {
+    // Keep the claimed buffer alive while the inflater holds pointers into it.
+    volatile mp_obj_t source = self->source;
+    if (source == MP_OBJ_NULL || source == MP_OBJ_SENTINEL) {
         mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("decode() without open()"));
+        return mp_const_none;
     }
     #if !MICROPY_PY_DEFLATE
     mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("pngio: decoding needs the deflate module in this firmware"));
     #else
-    const pngio_info_t *info = &self->info;
-    const mp_int_t x = a[ARG_x].u_int, y = a[ARG_y].u_int;
-    const mp_int_t stride = a[ARG_stride].u_obj == mp_const_none ? (mp_int_t)info->width : mp_obj_get_int(a[ARG_stride].u_obj);
-    if (x < 0 || y < 0 || stride < (mp_int_t)info->width || (unsigned long long)stride > SIZE_MAX / 2
-        || (unsigned long long)x > (unsigned long long)((size_t)stride - info->width)) {
-        mp_raise_ValueError(MP_ERROR_TEXT("the image doesn't fit across the target at that x and stride"));
+    const pngio_info_t snapshot = self->info;
+    const pngio_info_t *info = &snapshot;
+    const size_t line = 1 + info->rowbytes;
+    self->source = MP_OBJ_SENTINEL;
+    // Keep the claim through validation and allocation so either can be retried.
+    pngio_inflate_t *volatile inflater = NULL;
+    uint8_t *volatile scanlines = NULL;
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) != 0) {
+        if (scanlines != NULL) {
+            m_del(uint8_t, scanlines, 2 * line);
+        }
+        if (inflater != NULL) {
+            m_del_obj(pngio_inflate_t, inflater);
+        }
+        if (self->source == MP_OBJ_SENTINEL) {
+            self->source = source;
+        }
+        nlr_raise(MP_OBJ_FROM_PTR(nlr.ret_val));
     }
-    // A stride of at most SIZE_MAX / 2 keeps x + width there too, so the row limit below can't wrap.
+    const mp_int_t x = pngio_decode_int(a[ARG_x].u_obj), y = pngio_decode_int(a[ARG_y].u_obj);
+    const mp_int_t stride_arg = a[ARG_stride].u_obj == mp_const_none ? (mp_int_t)info->width : pngio_decode_int(a[ARG_stride].u_obj);
+    if (stride_arg < 1 || (unsigned long long)stride_arg > SIZE_MAX / 2) {
+        mp_raise_ValueError(MP_ERROR_TEXT("stride is out of range"));
+    }
+    const size_t stride = (size_t)stride_arg;
     mp_buffer_info_t dst;
     mp_get_buffer_raise(a[ARG_target].u_obj, &dst, MP_BUFFER_WRITE);
-    // Pixels from the target's start to the image's last one, checked before the multiply so a
-    // huge y or stride can't wrap it on a 32-bit port and let a short buffer through.
-    // y is tested before its cast: where mp_int_t is wider than size_t a cast would drop its top bits.
-    if ((unsigned long long)y > SIZE_MAX / 2) {
-        mp_raise_ValueError(MP_ERROR_TEXT("y and stride put the image beyond any buffer"));
-    }
-    const size_t last_row = (size_t)y + info->height - 1;
-    const size_t tail = (size_t)x + info->width;
-    if (last_row > (SIZE_MAX / 2 - tail) / (size_t)stride) {
-        mp_raise_ValueError(MP_ERROR_TEXT("y and stride put the image beyond any buffer"));
-    }
-    const size_t pixels = last_row * (size_t)stride + tail;
-    const size_t need = pixels * 2;
-    if (dst.len < need) {
-        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("target has %d bytes; %dx%d at (%d, %d) with stride %d needs %d"),
-            (int)dst.len, (int)info->width, (int)info->height, (int)x, (int)y, (int)stride, (int)need);
+    const size_t capacity = dst.len / 2;
+    uint32_t src_x, src_y;
+    size_t dst_x, dst_y;
+    const uint32_t width = pngio_clip_axis(x, info->width, stride, &src_x, &dst_x);
+    // Count rows that reach dst_x, including a short final row when it has pixels there.
+    const size_t target_rows = width && capacity > dst_x ? 1 + (capacity - 1 - dst_x) / stride : 0;
+    const uint32_t height = pngio_clip_axis(y, info->height, target_rows, &src_y, &dst_y);
+    size_t pixels = 0;
+    uint32_t last_width = 0;
+    if (height) {
+        const size_t last = (dst_y + height - 1) * stride + dst_x;
+        last_width = capacity - last < width ? (uint32_t)(capacity - last) : width;
+        pixels = last + last_width;
     }
     uint8_t *alpha = NULL;
     if (a[ARG_alpha].u_obj != mp_const_none) {
@@ -318,9 +378,10 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
         alpha = abuf.buf;
     }
     mp_buffer_info_t src;
-    mp_get_buffer_raise(self->source, &src, MP_BUFFER_READ);
+    mp_get_buffer_raise(source, &src, MP_BUFFER_READ);
 
     pngio_inflate_t *z = m_new_obj(pngio_inflate_t);
+    inflater = z;
     memset(z, 0, sizeof(*z));
     z->png = src.buf;
     z->len = src.len;
@@ -341,13 +402,26 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
         why = "PNG image data has no zlib header";
     }
     #endif
-    const size_t line = 1 + info->rowbytes;
-    uint8_t *window = m_new(uint8_t, 32768);
-    uint8_t *rows = m_new(uint8_t, 2 * line);
-    uint8_t *cur = rows, *prev = rows + line;
-    memset(prev, 0, line);
+    uint8_t *rows = NULL, *window = NULL;
     if (why == NULL) {
-        uzlib_uncompress_init(&z->d, window, 32768);
+        rows = m_new(uint8_t, 2 * line);
+        scanlines = rows;
+        window = self->window;
+        self->window = NULL;
+        if (window == NULL) {
+            window = m_new(uint8_t, PNGIO_WINDOW_SIZE);
+        }
+    }
+    nlr_pop();
+    if (self->source == MP_OBJ_SENTINEL) {
+        self->source = MP_OBJ_NULL;
+    }
+    if (why == NULL) {
+        uint8_t *cur = rows, *prev = rows + line;
+        memset(prev, 0, line);
+        // A malformed stream can reference unwritten history in uzlib.
+        memset(window, 0, PNGIO_WINDOW_SIZE);
+        uzlib_uncompress_init(&z->d, window, PNGIO_WINDOW_SIZE);
         uint16_t *out = (uint16_t *)dst.buf;
         for (uint32_t r = 0; r < info->height && why == NULL; r++) {
             why = pngio_inflate(z, cur, line);
@@ -355,10 +429,14 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
                 why = pngio_unfilter(cur[0], cur + 1, prev + 1, info->rowbytes, info->bpp);
             }
             if (why == NULL) {
-                const size_t at = (size_t)(y + r) * stride + x;
-                pngio_row_to_565(info, cur + 1, out + at, info->width);
-                if (alpha != NULL) {
-                    pngio_row_to_alpha(info, cur + 1, alpha + at, info->width);
+                // All rows feed the PNG filters and checksum, even outside the target.
+                if (r >= src_y && r < src_y + height) {
+                    const size_t at = (dst_y + (r - src_y)) * stride + dst_x;
+                    const uint32_t count = r + 1 == src_y + height ? last_width : width;
+                    pngio_row_to_565(info, cur + 1, out + at, src_x, count);
+                    if (alpha != NULL) {
+                        pngio_row_to_alpha(info, cur + 1, alpha + at, src_x, count);
+                    }
                 }
                 uint8_t *t = prev;
                 prev = cur;
@@ -368,12 +446,15 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
         if (why == NULL) {
             why = pngio_inflate_finish(z);
         }
+        m_del(uint8_t, rows, 2 * line);
+        if (self->reuse_window && self->window == NULL) {
+            self->window = window;
+        } else {
+            m_del(uint8_t, window, PNGIO_WINDOW_SIZE);
+        }
     }
-    m_del(uint8_t, rows, 2 * line);
-    m_del(uint8_t, window, 32768);
+    (void)source;
     m_del_obj(pngio_inflate_t, z);
-    self->opened = false;
-    self->source = mp_const_none;
     if (why != NULL) {
         mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("pngio: %s"), why);
     }

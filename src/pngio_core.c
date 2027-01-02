@@ -627,9 +627,10 @@ static void pixel_rgba(const pngio_info_t *info, const uint8_t *row, uint32_t x,
     }
 }
 
-void pngio_row_to_565(const pngio_info_t *info, const uint8_t *row, uint16_t *dst, uint32_t w) {
+void pngio_row_to_565(const pngio_info_t *info, const uint8_t *row, uint16_t *dst, uint32_t start, uint32_t w) {
     const int d = info->depth;
-    for (uint32_t x = 0; x < w; x++) {
+    for (uint32_t i = 0; i < w; i++) {
+        const uint32_t x = start + i;
         unsigned r, g, b;
         switch (info->ctype) {
             case 2:
@@ -642,13 +643,7 @@ void pngio_row_to_565(const pngio_info_t *info, const uint8_t *row, uint16_t *ds
                 r = g = b = row[2 * x];
                 break;
             default: {      // grey or palette, at 1, 2, 4 or 8 bits
-                unsigned v;
-                if (d == 8) {
-                    v = row[x];
-                } else {
-                    const unsigned per = 8 / d, shift = 8 - d - (x % per) * d;
-                    v = (row[x / per] >> shift) & ((1u << d) - 1);
-                }
+                unsigned v = d == 8 ? row[x] : sample_low(row, x, d);
                 if (info->ctype == 3) {
                     if (v >= info->npalette) {
                         v = 0;
@@ -662,23 +657,23 @@ void pngio_row_to_565(const pngio_info_t *info, const uint8_t *row, uint16_t *ds
                 break;
             }
         }
-        dst[x] = to565(r, g, b);
+        dst[i] = to565(r, g, b);
     }
 }
 
-void pngio_row_to_alpha(const pngio_info_t *info, const uint8_t *row, uint8_t *dst, uint32_t w) {
+void pngio_row_to_alpha(const pngio_info_t *info, const uint8_t *row, uint8_t *dst, uint32_t start, uint32_t w) {
     if (info->ctype == 4 || info->ctype == 6) {
         // each pixel's last byte; indexed from the row's start so no pointer runs past its end
         const uint32_t n = info->bpp;
         for (uint32_t x = 0; x < w; x++) {
-            dst[x] = row[x * n + n - 1];
+            dst[x] = row[(start + x) * n + n - 1];
         }
     } else if (info->ntrans == 0) {
         memset(dst, 255, w);
     } else {
         for (uint32_t x = 0; x < w; x++) {
             unsigned r, g, b, a;
-            pixel_rgba(info, row, x, &r, &g, &b, &a);
+            pixel_rgba(info, row, start + x, &r, &g, &b, &a);
             dst[x] = (uint8_t)a;
         }
     }

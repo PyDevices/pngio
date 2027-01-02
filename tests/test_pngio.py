@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""pngio on MicroPython: round trips, sizes and times. Runs on unix and on boards.
+"""PNG round trips, sizes and times on MicroPython and CPython.
 
     micropython test_pngio.py [--out DIR]
 
@@ -15,6 +15,7 @@ Bars fixed before the first run:
   bits changing nothing;
 - a stride wider than the image, and decode() at (x, y) into a bigger
   target, place pixels where they belong and touch nothing else;
+- clipped RGB565 and alpha match a crop of the full decode;
 - decode(alpha=) writes 255 for an opaque PNG, placed as the pixels are
   (check_pngio_pillow.py checks the transparent kinds);
 - a flat 480x270 UI frame encodes to under 2 % of the stored 389 KB;
@@ -30,6 +31,7 @@ import time
 
 import pngio
 
+NATIVE = sys.implementation.name != "cpython"
 OUT = None
 _argv = getattr(sys, "argv", [])
 if "--out" in _argv:
@@ -84,6 +86,170 @@ def expect_raises(exc, fn, text):
         assert text in str(e), (text, str(e))
         return
     raise AssertionError("no %s (%s)" % (exc.__name__, text))
+
+
+def check_clip():
+    # A 32x32 two-bit palette icon with four different opacity values.
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000200000002002030000000e149267000000"
+        "0c504c5445ff404000ff400040ffffffffaf0a53890000000474524e53001f80ffb268f5"
+        "110000005d49444154789c7dceb10d80300c44d1c41223305046a0b8148cc04019225730"
+        "420662040a904ee074b65ef7a59353de871890c55020568f2e33918f586f556c5b21b600"
+        "321307251af494be8b063d9d17251af47493120d7af237fec11743a15cce808fc9e70000"
+        "000049454e44ae426082"
+    )
+    d = pngio.PngDecoder()
+    w, h = d.open(png)
+    full, full_alpha = bytearray(w * h * 2), bytearray(w * h)
+    d.decode(full, alpha=full_alpha)
+    assert set(full_alpha) == {0, 31, 128, 255}
+
+    for stride, size, x, y in (
+        (480, 480 * 17, 0, 10),
+        (480, 480 * 17, 0, -10),
+        (480, 480 * 17, 470, -10),
+        (480, 480 * 17, -3, 10),
+        (13, 13 * 3 + 5, -3, -2),
+        (13, 13 * 3 + 5, 6, 1),
+        (13, 13 * 3, sys.maxsize, 0),
+        (13, 13 * 3, 0, -sys.maxsize),
+    ):
+        target = bytearray(b"\x55" * (size * 2 + (size % stride != 0)))
+        alpha = bytearray(b"\x5a" * (size + 3))
+        want, want_alpha = bytearray(target), bytearray(alpha)
+        for i in range(size):
+            dst_y, dst_x = divmod(i, stride)
+            if x <= dst_x < x + w and y <= dst_y < y + h:
+                src = (dst_y - y) * w + dst_x - x
+                want[2 * i:2 * i + 2] = full[2 * src:2 * src + 2]
+                want_alpha[i] = full_alpha[src]
+        print("decode 32x32 at (%d, %d) into stride %d, %d target pixels" % (x, y, stride, size))
+        d.open(png)
+        d.decode(target, x, y, stride=stride, alpha=alpha)
+        assert target == want and alpha == want_alpha, (x, y, stride, size)
+    print("clipped RGB565 and alpha match the full decode")
+
+
+def check_window(png):
+    d = pngio.PngDecoder(reuse_window=True)
+    w, h = d.open(png)
+    target = bytearray(w * h * 2)
+    gc.collect()
+    gc.disable()
+    try:
+        before = gc.mem_alloc()
+        d.decode(target)
+        window = gc.mem_alloc() - before
+        assert 32768 <= window < 32768 + 4096, window
+        expected = bytes(target)
+        before = gc.mem_alloc()
+        for _ in range(8):
+            target[0] ^= 255
+            d.open(png)
+            d.decode(target)
+            assert target == expected
+        growth = gc.mem_alloc() - before
+        assert growth < 4096, growth
+    finally:
+        gc.enable()
+    print("inflate window kept %d bytes; 8 subsequent decodes grew heap by %d bytes" % (window, growth))
+
+
+def check_decode_claim(png):
+    d = pngio.PngDecoder(reuse_window=True)
+    w, h = d.open(png)
+    want = bytearray(w * h * 2)
+    d.decode(want)
+    target = bytearray(len(want))
+
+    class Reenter:
+        def __init__(self, value, next_png=None):
+            self.value = value
+            self.next_png = next_png
+
+        def __int__(self):
+            expect_raises(RuntimeError, lambda: d.decode(target), "without open")
+            if self.next_png is not None:
+                d.open(self.next_png)
+            return self.value
+
+    for arg, value in (("stride", w), ("x", 0), ("y", 0)):
+        d.open(png)
+        target[0] ^= 255
+        d.decode(target, **{arg: Reenter(value)})
+        assert target == want
+    dot = pngio.PngEncoder().encode(b"\xff\xff", 1, 1)
+    d.open(png)
+    target[0] ^= 255
+    d.decode(target, stride=Reenter(w, dot))
+    assert target == want
+    pixel = bytearray(2)
+    d.decode(pixel)
+    assert pixel == b"\xff\xff"
+    print("argument conversion cannot take the current image and can open the next one")
+
+
+def check_bad_window_header(png):
+    broken = bytearray(png)
+    broken[png.find(b"IDAT") + 4] = 0
+    d = pngio.PngDecoder(reuse_window=True)
+    w, h = d.open(broken)
+    target = bytearray(w * h * 2)
+    gc.collect()
+    gc.disable()
+    try:
+        before = gc.mem_alloc()
+        expect_raises(ValueError, lambda: d.decode(target), "no zlib header")
+        growth = gc.mem_alloc() - before
+        assert growth < 4096, growth
+    finally:
+        gc.enable()
+    print("invalid zlib header kept no inflate window")
+
+
+def check_decode_overflow(png, arg):
+    d = pngio.PngDecoder()
+    w, h = d.open(png)
+    pixels, opacity = b"\x55" * (w * h * 2), b"\x5a" * (w * h)
+    target, alpha = bytearray(pixels), bytearray(opacity)
+    for value in (1 << 64, (1 << 64) + 1, -(1 << 64)):
+        d.open(png)
+        try:
+            d.decode(target, alpha=alpha, **{arg: value})
+        except OverflowError:
+            assert target == pixels and alpha == opacity, arg
+        else:
+            raise AssertionError("%s=%d did not raise OverflowError" % (arg, value))
+    print("%s overflow raises before writing RGB565 or alpha" % arg)
+
+
+def check_decode_memory_retry(png, expected):
+    d = pngio.PngDecoder(reuse_window=True)
+    w, h = d.open(png)
+    target = bytearray(w * h * 2)
+    decode = d.decode
+    gc.collect()
+    block_size = 16 * 1024
+    blocks = [None] * (gc.mem_free() // block_size + 1)
+    try:
+        try:
+            for i in range(len(blocks)):
+                blocks[i] = bytearray(block_size)
+        except MemoryError:
+            pass
+        # 16 KiB blocks exhaust the space for a fresh 32 KiB window.
+        try:
+            decode(target)
+        except MemoryError:
+            pass
+        else:
+            raise AssertionError("decode succeeded under heap pressure")
+    finally:
+        blocks = None
+        gc.collect()
+    decode(target)
+    assert target == expected
+    print("decode retried after MemoryError without another open")
 
 
 def main():
@@ -181,38 +347,32 @@ def main():
     expect_raises(ValueError, lambda: d.decode(target, 7, 4, stride=60, alpha=bytearray(13 * 60 + 36)), "alpha has")
     d.decode(target, 7, 4, stride=60, alpha=bytearray(13 * 60 + 37))
     print("alpha is 255 over the same block of an opaque PNG, and a short alpha buffer is refused")
-    # rows times stride wraps a size_t to a few bytes if it is multiplied unchecked: 2**40 rows of
-    # 2**30 pixels on a 64-bit port, 2**20 rows of 2**12 on a 32-bit one
+    check_clip()
+    # Extreme offsets used to enter a row-times-stride calculation that could wrap.
+    before, before_alpha = bytes(target), bytes(alpha)
     big_y, big_stride = (1 << 40, 1 << 30) if sys.maxsize > 1 << 32 else (1 << 20, 1 << 12)
-    d.open(png)
-    expect_raises(ValueError, lambda: d.decode(target, 0, big_y, stride=big_stride), "beyond")
-    d.open(png)
-    expect_raises(ValueError, lambda: d.decode(target, 0, big_y, stride=big_stride, alpha=alpha), "beyond")
-    # on a 1-pixel-wide PNG, an x at the top of the port's int wraps x + width negative if they
-    # are added before the compare; stride 0 would then divide by zero, stride 1 write past the end
-    dot = pngio.PngEncoder().encode(bytearray(2), 1, 1)
-    for stride in (0, 1):
-        d.open(dot)
-        expect_raises(ValueError, lambda: d.decode(target, sys.maxsize, 0, stride=stride), "doesn't fit")
-    # where the port's int is wider than size_t (a nan-boxed 32-bit build) an x or y of 2**32
-    # must be refused, not cut to 0; a port whose int can't hold 2**32 refuses it as an overflow
-    for x, y in ((1 << 32, 0), (0, 1 << 32)):
+    offscreen_errors = (OverflowError,) if NATIVE else (OverflowError, ValueError)
+    for x, y, stride in ((0, big_y, big_stride), (1 << 32, 0, 60), (0, 1 << 32, 60)):
         d.open(png)
         try:
-            d.decode(target, x, y, stride=60)
+            d.decode(target, x, y, stride=stride, alpha=alpha)
+        except offscreen_errors:
+            pass
+        assert target == before and alpha == before_alpha
+
+    for stride in (-1, 0):
+        d.open(png)
+        expect_raises(ValueError, lambda: d.decode(target, stride=stride), "stride")
+    if sys.maxsize <= 0x7fffffff:
+        # A nan-boxed 32-bit build accepts this int, but it cannot be a stride.
+        d.open(png)
+        try:
+            d.decode(target, stride=(1 << 31) + 1)
         except (ValueError, OverflowError):
-            continue
-        raise AssertionError("decode() at x=%d, y=%d wasn't refused" % (x, y))
-    # a stride past half of size_t lets x + width pass it too, and the room left for rows wraps:
-    # a nan-boxed 32-bit build took this 4-byte target for a 1-pixel PNG two gigapixels in
-    d.open(dot)
-    try:
-        d.decode(bytearray(4), 1 << 31, 1, stride=(1 << 31) + 1)
-    except (ValueError, OverflowError):
-        pass
-    else:
-        raise AssertionError("a stride of 2**31 + 1 put a 1-pixel PNG in a 4-byte target")
-    print("a y and stride past any buffer are refused before anything is written")
+            pass
+        else:
+            raise AssertionError("stride past half of size_t was accepted")
+    print("extreme offsets leave both buffers alone, and invalid strides are refused")
 
     print("== 4. a UI frame's size, and the time")
     ui = picture(480, 270, "ui")
@@ -220,12 +380,13 @@ def main():
         enc = None
         gc.collect()        # the last encoder's scratch goes before the next one's
         enc = pngio.PngEncoder(level=level)
-        before = gc.mem_free()
-        enc.encode(ui, 480, 270)
-        gc.collect()
-        held = before - gc.mem_free()
-        print("level %d: the encoder, still referenced, holds %d bytes" % (level, held))
-        assert held < 4096, "an encoder keeps its scratch after encode returns"
+        if NATIVE:
+            before = gc.mem_free()
+            enc.encode(ui, 480, 270)
+            gc.collect()
+            held = before - gc.mem_free()
+            print("level %d: the encoder, still referenced, holds %d bytes" % (level, held))
+            assert held < 4096, "an encoder keeps its scratch after encode returns"
         t = ticks()
         png = enc.encode(ui, 480, 270)
         ms = ticks() - t
@@ -247,13 +408,22 @@ def main():
     expect_raises(ValueError, lambda: enc.encode(bytearray(200), 10, 10, format=9), "format")
     expect_raises(ValueError, lambda: pngio.PngEncoder(level=0), "level")
     expect_raises(ValueError, lambda: d.open(b"GIF89a" + bytes(40)), "not a PNG")
-    good = pngio.PngEncoder().encode(picture(8, 8, "grad"), 8, 8)
+    expected = picture(8, 8, "grad")
+    good = pngio.PngEncoder().encode(expected, 8, 8)
     bad = bytearray(good)
     bad[60] ^= 0xFF                 # inside the image data
     d.open(bad)
     expect_raises(ValueError, lambda: d.decode(bytearray(128)), "PNG")
+    d.open(bad)
+    expect_raises(ValueError, lambda: d.decode(bytearray(0), -8, 0), "PNG")
     d.open(good)
-    expect_raises(ValueError, lambda: d.decode(bytearray(100)), "needs")
+    short_target = bytearray(b"\x55" * 99)
+    short_alpha = bytearray(49)
+    expect_raises(ValueError, lambda: d.decode(short_target, alpha=bytearray(48)), "alpha has")
+    d.decode(short_target, alpha=short_alpha)
+    assert short_target[:-1] == expected[:98] and short_target[-1] == 0x55
+    assert short_alpha == b"\xff" * 49
+    print("short target clips to its complete pixels and clips alpha with it")
     expect_raises(RuntimeError, lambda: pngio.PngDecoder().decode(bytearray(128)), "open()")
     print("each raises, naming the problem")
 
@@ -269,7 +439,15 @@ def main():
     finally:
         os.remove(path)
     print("a path and a stream each open")
+    if NATIVE:
+        check_decode_claim(good)
+        check_bad_window_header(good)
+        for arg in ("x", "y", "stride"):
+            check_decode_overflow(good, arg)
+        check_decode_memory_retry(good, expected)
+        check_window(good)
     print("pngio tests passed, %d ms" % (ticks() - t0))
 
 
-main()
+if __name__ == "__main__":
+    main()

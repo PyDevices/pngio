@@ -89,6 +89,7 @@ class PngDecoder:
     without it raises OSError from `decode`.
 
     `width` and `height` are properties, valid after a successful `open`.
+    A decoder handles one decode at a time, so give each thread its own instance.
     """
 
     width: int
@@ -96,7 +97,14 @@ class PngDecoder:
     height: int
     """Height in pixels of the image the last `open` accepted."""
 
-    def __init__(self) -> None: ...
+    def __init__(self, *, reuse_window: bool = False) -> None:
+        """Make a PNG decoder.
+
+        Args:
+            reuse_window: Keep one 32 KiB inflate window after the first
+                decode and reuse it for later decodes on this instance.
+                The window is freed when the decoder is collected.
+        """
     def open(self, source: str | bytes | bytearray | memoryview | object) -> tuple[int, int]:
         """Read a PNG's header and return its size.
 
@@ -125,21 +133,22 @@ class PngDecoder:
         and RGBA, the `tRNS` table for palette, grey and RGB files that have
         one, and 255 for an opaque PNG.
 
-        Pixels of either buffer outside the image are left alone. Call `open`
+        Only pixels inside the target are written, including complete pixels in
+        a partial last row. The same clipping applies to `alpha`. Call `open`
         again before the next decode.
 
         Args:
             target: A writable buffer of native-order RGB565 pixels.
-            x: Where the image's left edge lands.
-            y: Where its top edge lands.
+            x: Where the image's left edge lands. Can be negative.
+            y: Where its top edge lands. Can be negative.
             stride: Pixels from the start of one row of the target to the
                 next, which is the image's width when None.
             alpha: A writable buffer of one byte a pixel, with the same `x`,
-                `y` and `stride` as the target.
+                `y` and `stride` as the target. It must reach the last pixel written.
 
         Raises:
-            ValueError: The target or `alpha` is too small, or the data is
-                corrupt.
+            ValueError: The stride is invalid, `alpha` is too small for the
+                pixels written, or the data is corrupt.
             OSError: The firmware has no `deflate` module.
         """
 

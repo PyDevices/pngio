@@ -77,6 +77,12 @@ Native-order RGB565 into a writable buffer, with the image's top-left at
 `(x, y)` and rows `stride` pixels apart (default: the image's width). It reads
 8-bit grey, RGB, palette, grey with alpha and RGBA, and 1, 2 and 4-bit grey and
 palette. It refuses interlaced PNGs and 16-bit depth. One decode per `open()`.
+A decoder handles one decode at a time, so give each thread its own instance.
+
+The decoder can draw into a band. Pass the band's width as `stride` and
+place the image relative to the band's top-left. You can use negative
+coordinates. The decoder writes only pixels inside the target, including any
+complete pixels in a partial last row.
 
 The colour goes into the target as it is, not blended. For the transparency,
 pass `alpha`, a writable buffer of one byte a pixel with the same `x`, `y` and
@@ -90,8 +96,14 @@ d.decode(pix, alpha=alpha)                          # 0 transparent, 255 opaque
 
 The same pass also writes each pixel's opacity: the alpha channel for grey with
 alpha and RGBA, the `tRNS` table for palette, grey and RGB files that have one,
-and 255 for an opaque PNG. Pixels of either buffer outside the image are left
-alone.
+and 255 for an opaque PNG. The same clipping applies to both buffers. Size
+`alpha` to cover the last pixel written using the target's stride.
+
+For repeated draws, create a `PngDecoder(reuse_window=True)` and use that
+instance for each `open()` and `decode()` pair. In firmware and the native
+module, the first decode allocates a 32 KiB inflate window that stays with the
+decoder until it is collected. By default, each decode allocates and frees its
+own window.
 
 Bad arguments and bad data raise `ValueError`, saying what's wrong. A corrupt
 image is caught by its checksum. On a firmware without the `deflate` module,

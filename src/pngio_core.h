@@ -84,11 +84,11 @@ bool pngio_next_idat(const uint8_t *png, size_t len, size_t *pos, const uint8_t 
 // zeros for the first). NULL, or why the filter type is bad.
 const char *pngio_unfilter(uint8_t ftype, uint8_t *row, const uint8_t *prev, size_t rowbytes, int bpp);
 
-// One unfiltered row to native-order RGB565 (the colour only).
-void pngio_row_to_565(const pngio_info_t *info, const uint8_t *row, uint16_t *dst, uint32_t w);
+// Convert w pixels from column start of an unfiltered row to native-order RGB565.
+void pngio_row_to_565(const pngio_info_t *info, const uint8_t *row, uint16_t *dst, uint32_t start, uint32_t w);
 
-// One unfiltered row to its opacity, a byte a pixel (255: opaque).
-void pngio_row_to_alpha(const pngio_info_t *info, const uint8_t *row, uint8_t *dst, uint32_t w);
+// Convert w pixels from column start of an unfiltered row to opacity (255: opaque).
+void pngio_row_to_alpha(const pngio_info_t *info, const uint8_t *row, uint8_t *dst, uint32_t start, uint32_t w);
 
 // One unfiltered row to LVGL's B, G, R (3 bytes/px) or B, G, R, A (4 bytes/px).
 void pngio_row_to_bgr888(const pngio_info_t *info, const uint8_t *row, uint8_t *dst, uint32_t w);
