@@ -10,7 +10,7 @@ window rather than the whole image. A 480x270 screen of flat panels encodes to
 under 5 KB.
 
 The same code runs on every MicroPython port. On CPython, the `pngio` module
-in the desktop package gives the same API over Pillow.
+in the desktop package uses Pillow.
 """
 
 __revision__: str
@@ -125,21 +125,22 @@ class PngDecoder:
         and RGBA, the `tRNS` table for palette, grey and RGB files that have
         one, and 255 for an opaque PNG.
 
-        Pixels of either buffer outside the image are left alone. Call `open`
+        Only pixels inside the target are written, including complete pixels in
+        a partial last row. The same clipping applies to `alpha`. Call `open`
         again before the next decode.
 
         Args:
             target: A writable buffer of native-order RGB565 pixels.
-            x: Where the image's left edge lands.
-            y: Where its top edge lands.
+            x: Where the image's left edge lands. Can be negative.
+            y: Where its top edge lands. Can be negative.
             stride: Pixels from the start of one row of the target to the
                 next, which is the image's width when None.
             alpha: A writable buffer of one byte a pixel, with the same `x`,
-                `y` and `stride` as the target.
+                `y` and `stride` as the target. It must reach the last pixel written.
 
         Raises:
-            ValueError: The target or `alpha` is too small, or the data is
-                corrupt.
+            ValueError: The stride is invalid, `alpha` is too small for the
+                pixels written, or the data is corrupt.
             OSError: The firmware has no `deflate` module.
         """
 

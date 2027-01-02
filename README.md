@@ -16,7 +16,7 @@ omip.install("pngio")
 `omip` installs the native `.mpy` that fits your board. Run
 `mip.install("github:PyDevices/omnipython/lib/omip.py")` once to put it on the
 board. Plain `mip` can't choose a native file. On a desktop,
-`pip install omnipython-desktop` gives the same API over Pillow.
+`pip install omnipython-desktop` provides PNG encoding and decoding over Pillow.
 
 See [pngio in the native module catalogue](https://pydevices.github.io/native-modules/#pngio)
 for the boards and platforms it has been tested on.
@@ -78,6 +78,11 @@ Native-order RGB565 into a writable buffer, with the image's top-left at
 8-bit grey, RGB, palette, grey with alpha and RGBA, and 1, 2 and 4-bit grey and
 palette. It refuses interlaced PNGs and 16-bit depth. One decode per `open()`.
 
+The C decoder can draw into a band. Pass the band's width as `stride` and
+place the image relative to the band's top-left. You can use negative
+coordinates. The decoder writes only pixels inside the target, including any
+complete pixels in a partial last row.
+
 The colour goes into the target as it is, not blended. For the transparency,
 pass `alpha`, a writable buffer of one byte a pixel with the same `x`, `y` and
 `stride` as the target:
@@ -90,8 +95,8 @@ d.decode(pix, alpha=alpha)                          # 0 transparent, 255 opaque
 
 The same pass also writes each pixel's opacity: the alpha channel for grey with
 alpha and RGBA, the `tRNS` table for palette, grey and RGB files that have one,
-and 255 for an opaque PNG. Pixels of either buffer outside the image are left
-alone.
+and 255 for an opaque PNG. The same clipping applies to both buffers. Size
+`alpha` to cover the last pixel written using the target's stride.
 
 Bad arguments and bad data raise `ValueError`, saying what's wrong. A corrupt
 image is caught by its checksum. On a firmware without the `deflate` module,

@@ -257,6 +257,27 @@ static const char *pngio_inflate_finish(pngio_inflate_t *z) {
     }
     return "PNG image data runs on past the image";
 }
+
+// Intersect one image axis with the target before narrowing the offset or
+// negating it. On some ports mp_int_t is wider than size_t.
+static uint32_t pngio_clip_axis(mp_int_t offset, uint32_t length, size_t limit, uint32_t *src, size_t *dst) {
+    *src = 0;
+    *dst = 0;
+    if (offset < 0) {
+        if (offset <= -(mp_int_t)length) {
+            return 0;
+        }
+        *src = (uint32_t)-offset;
+    } else {
+        if ((unsigned long long)offset >= limit) {
+            return 0;
+        }
+        *dst = (size_t)offset;
+    }
+    const size_t available = limit - *dst;
+    const uint32_t remaining = length - *src;
+    return available < remaining ? (uint32_t)available : remaining;
+}
 #endif
 
 // decode(target, x=0, y=0, *, stride=None, alpha=None): native-order RGB565
@@ -282,30 +303,26 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
     #else
     const pngio_info_t *info = &self->info;
     const mp_int_t x = a[ARG_x].u_int, y = a[ARG_y].u_int;
-    const mp_int_t stride = a[ARG_stride].u_obj == mp_const_none ? (mp_int_t)info->width : mp_obj_get_int(a[ARG_stride].u_obj);
-    if (x < 0 || y < 0 || stride < (mp_int_t)info->width || (unsigned long long)stride > SIZE_MAX / 2
-        || (unsigned long long)x > (unsigned long long)((size_t)stride - info->width)) {
-        mp_raise_ValueError(MP_ERROR_TEXT("the image doesn't fit across the target at that x and stride"));
+    const mp_int_t stride_arg = a[ARG_stride].u_obj == mp_const_none ? (mp_int_t)info->width : mp_obj_get_int(a[ARG_stride].u_obj);
+    if (stride_arg < 1 || (unsigned long long)stride_arg > SIZE_MAX / 2) {
+        mp_raise_ValueError(MP_ERROR_TEXT("stride is out of range"));
     }
-    // A stride of at most SIZE_MAX / 2 keeps x + width there too, so the row limit below can't wrap.
+    const size_t stride = (size_t)stride_arg;
     mp_buffer_info_t dst;
     mp_get_buffer_raise(a[ARG_target].u_obj, &dst, MP_BUFFER_WRITE);
-    // Pixels from the target's start to the image's last one, checked before the multiply so a
-    // huge y or stride can't wrap it on a 32-bit port and let a short buffer through.
-    // y is tested before its cast: where mp_int_t is wider than size_t a cast would drop its top bits.
-    if ((unsigned long long)y > SIZE_MAX / 2) {
-        mp_raise_ValueError(MP_ERROR_TEXT("y and stride put the image beyond any buffer"));
-    }
-    const size_t last_row = (size_t)y + info->height - 1;
-    const size_t tail = (size_t)x + info->width;
-    if (last_row > (SIZE_MAX / 2 - tail) / (size_t)stride) {
-        mp_raise_ValueError(MP_ERROR_TEXT("y and stride put the image beyond any buffer"));
-    }
-    const size_t pixels = last_row * (size_t)stride + tail;
-    const size_t need = pixels * 2;
-    if (dst.len < need) {
-        mp_raise_msg_varg(&mp_type_ValueError, MP_ERROR_TEXT("target has %d bytes; %dx%d at (%d, %d) with stride %d needs %d"),
-            (int)dst.len, (int)info->width, (int)info->height, (int)x, (int)y, (int)stride, (int)need);
+    const size_t capacity = dst.len / 2;
+    uint32_t src_x, src_y;
+    size_t dst_x, dst_y;
+    const uint32_t width = pngio_clip_axis(x, info->width, stride, &src_x, &dst_x);
+    // Count rows that reach dst_x, including a short final row when it has pixels there.
+    const size_t target_rows = width && capacity > dst_x ? 1 + (capacity - 1 - dst_x) / stride : 0;
+    const uint32_t height = pngio_clip_axis(y, info->height, target_rows, &src_y, &dst_y);
+    size_t pixels = 0;
+    uint32_t last_width = 0;
+    if (height) {
+        const size_t last = (dst_y + height - 1) * stride + dst_x;
+        last_width = capacity - last < width ? (uint32_t)(capacity - last) : width;
+        pixels = last + last_width;
     }
     uint8_t *alpha = NULL;
     if (a[ARG_alpha].u_obj != mp_const_none) {
@@ -355,10 +372,14 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
                 why = pngio_unfilter(cur[0], cur + 1, prev + 1, info->rowbytes, info->bpp);
             }
             if (why == NULL) {
-                const size_t at = (size_t)(y + r) * stride + x;
-                pngio_row_to_565(info, cur + 1, out + at, info->width);
-                if (alpha != NULL) {
-                    pngio_row_to_alpha(info, cur + 1, alpha + at, info->width);
+                // All rows feed the PNG filters and checksum, even outside the target.
+                if (r >= src_y && r < src_y + height) {
+                    const size_t at = (dst_y + (r - src_y)) * stride + dst_x;
+                    const uint32_t count = r + 1 == src_y + height ? last_width : width;
+                    pngio_row_to_565(info, cur + 1, out + at, src_x, count);
+                    if (alpha != NULL) {
+                        pngio_row_to_alpha(info, cur + 1, alpha + at, src_x, count);
+                    }
                 }
                 uint8_t *t = prev;
                 prev = cur;

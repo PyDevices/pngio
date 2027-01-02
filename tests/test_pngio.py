@@ -15,6 +15,7 @@ Bars fixed before the first run:
   bits changing nothing;
 - a stride wider than the image, and decode() at (x, y) into a bigger
   target, place pixels where they belong and touch nothing else;
+- clipped RGB565 and alpha match a crop of the full decode;
 - decode(alpha=) writes 255 for an opaque PNG, placed as the pixels are
   (check_pngio_pillow.py checks the transparent kinds);
 - a flat 480x270 UI frame encodes to under 2 % of the stored 389 KB;
@@ -30,6 +31,7 @@ import time
 
 import pngio
 
+NATIVE = sys.implementation.name != "cpython"
 OUT = None
 _argv = getattr(sys, "argv", [])
 if "--out" in _argv:
@@ -84,6 +86,48 @@ def expect_raises(exc, fn, text):
         assert text in str(e), (text, str(e))
         return
     raise AssertionError("no %s (%s)" % (exc.__name__, text))
+
+
+def check_clip():
+    # A 32x32 two-bit palette icon with four different opacity values.
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000200000002002030000000e149267000000"
+        "0c504c5445ff404000ff400040ffffffffaf0a53890000000474524e53001f80ffb268f5"
+        "110000005d49444154789c7dceb10d80300c44d1c41223305046a0b8148cc04019225730"
+        "420662040a904ee074b65ef7a59353de871890c55020568f2e33918f586f556c5b21b600"
+        "321307251af494be8b063d9d17251af47493120d7af237fec11743a15cce808fc9e70000"
+        "000049454e44ae426082"
+    )
+    d = pngio.PngDecoder()
+    w, h = d.open(png)
+    full, full_alpha = bytearray(w * h * 2), bytearray(w * h)
+    d.decode(full, alpha=full_alpha)
+    assert set(full_alpha) == {0, 31, 128, 255}
+
+    for stride, size, x, y in (
+        (480, 480 * 17, 0, 10),
+        (480, 480 * 17, 0, -10),
+        (480, 480 * 17, 470, -10),
+        (480, 480 * 17, -3, 10),
+        (13, 13 * 3 + 5, -3, -2),
+        (13, 13 * 3 + 5, 6, 1),
+        (13, 13 * 3, sys.maxsize, 0),
+        (13, 13 * 3, 0, -sys.maxsize),
+    ):
+        target = bytearray(b"\x55" * (size * 2 + (size % stride != 0)))
+        alpha = bytearray(b"\x5a" * (size + 3))
+        want, want_alpha = bytearray(target), bytearray(alpha)
+        for i in range(size):
+            dst_y, dst_x = divmod(i, stride)
+            if x <= dst_x < x + w and y <= dst_y < y + h:
+                src = (dst_y - y) * w + dst_x - x
+                want[2 * i:2 * i + 2] = full[2 * src:2 * src + 2]
+                want_alpha[i] = full_alpha[src]
+        print("decode 32x32 at (%d, %d) into stride %d, %d target pixels" % (x, y, stride, size))
+        d.open(png)
+        d.decode(target, x, y, stride=stride, alpha=alpha)
+        assert target == want and alpha == want_alpha, (x, y, stride, size)
+    print("clipped RGB565 and alpha match the full decode")
 
 
 def main():
@@ -181,38 +225,33 @@ def main():
     expect_raises(ValueError, lambda: d.decode(target, 7, 4, stride=60, alpha=bytearray(13 * 60 + 36)), "alpha has")
     d.decode(target, 7, 4, stride=60, alpha=bytearray(13 * 60 + 37))
     print("alpha is 255 over the same block of an opaque PNG, and a short alpha buffer is refused")
-    # rows times stride wraps a size_t to a few bytes if it is multiplied unchecked: 2**40 rows of
-    # 2**30 pixels on a 64-bit port, 2**20 rows of 2**12 on a 32-bit one
+    if NATIVE:
+        check_clip()
+    # Extreme offsets used to enter a row-times-stride calculation that could wrap.
+    before, before_alpha = bytes(target), bytes(alpha)
     big_y, big_stride = (1 << 40, 1 << 30) if sys.maxsize > 1 << 32 else (1 << 20, 1 << 12)
-    d.open(png)
-    expect_raises(ValueError, lambda: d.decode(target, 0, big_y, stride=big_stride), "beyond")
-    d.open(png)
-    expect_raises(ValueError, lambda: d.decode(target, 0, big_y, stride=big_stride, alpha=alpha), "beyond")
-    # on a 1-pixel-wide PNG, an x at the top of the port's int wraps x + width negative if they
-    # are added before the compare; stride 0 would then divide by zero, stride 1 write past the end
-    dot = pngio.PngEncoder().encode(bytearray(2), 1, 1)
-    for stride in (0, 1):
-        d.open(dot)
-        expect_raises(ValueError, lambda: d.decode(target, sys.maxsize, 0, stride=stride), "doesn't fit")
-    # where the port's int is wider than size_t (a nan-boxed 32-bit build) an x or y of 2**32
-    # must be refused, not cut to 0; a port whose int can't hold 2**32 refuses it as an overflow
-    for x, y in ((1 << 32, 0), (0, 1 << 32)):
+    offscreen_errors = (OverflowError,) if NATIVE else (OverflowError, ValueError)
+    for x, y, stride in ((0, big_y, big_stride), (1 << 32, 0, 60), (0, 1 << 32, 60)):
         d.open(png)
         try:
-            d.decode(target, x, y, stride=60)
+            d.decode(target, x, y, stride=stride, alpha=alpha)
+        except offscreen_errors:
+            pass
+        assert target == before and alpha == before_alpha
+
+    for stride in (-1, 0):
+        d.open(png)
+        expect_raises(ValueError, lambda: d.decode(target, stride=stride), "stride")
+    if sys.maxsize <= 0x7fffffff:
+        # A nan-boxed 32-bit build accepts this int, but it cannot be a stride.
+        d.open(png)
+        try:
+            d.decode(target, stride=(1 << 31) + 1)
         except (ValueError, OverflowError):
-            continue
-        raise AssertionError("decode() at x=%d, y=%d wasn't refused" % (x, y))
-    # a stride past half of size_t lets x + width pass it too, and the room left for rows wraps:
-    # a nan-boxed 32-bit build took this 4-byte target for a 1-pixel PNG two gigapixels in
-    d.open(dot)
-    try:
-        d.decode(bytearray(4), 1 << 31, 1, stride=(1 << 31) + 1)
-    except (ValueError, OverflowError):
-        pass
-    else:
-        raise AssertionError("a stride of 2**31 + 1 put a 1-pixel PNG in a 4-byte target")
-    print("a y and stride past any buffer are refused before anything is written")
+            pass
+        else:
+            raise AssertionError("stride past half of size_t was accepted")
+    print("extreme offsets leave both buffers alone, and invalid strides are refused")
 
     print("== 4. a UI frame's size, and the time")
     ui = picture(480, 270, "ui")
@@ -252,8 +291,15 @@ def main():
     bad[60] ^= 0xFF                 # inside the image data
     d.open(bad)
     expect_raises(ValueError, lambda: d.decode(bytearray(128)), "PNG")
-    d.open(good)
-    expect_raises(ValueError, lambda: d.decode(bytearray(100)), "needs")
+    if NATIVE:
+        d.open(bad)
+        expect_raises(ValueError, lambda: d.decode(bytearray(0), -8, 0), "PNG")
+        d.open(good)
+        expect_raises(ValueError, lambda: d.decode(bytearray(99), alpha=bytearray(48)), "alpha has")
+        d.decode(bytearray(99), alpha=bytearray(49))
+    else:
+        d.open(good)
+        expect_raises(ValueError, lambda: d.decode(bytearray(100)), "needs")
     expect_raises(RuntimeError, lambda: pngio.PngDecoder().decode(bytearray(128)), "open()")
     print("each raises, naming the problem")
 
