@@ -155,6 +155,58 @@ def check_window(png):
     print("inflate window kept %d bytes; 8 subsequent decodes grew heap by %d bytes" % (window, growth))
 
 
+def check_decode_claim(png):
+    d = pngio.PngDecoder(reuse_window=True)
+    w, h = d.open(png)
+    want = bytearray(w * h * 2)
+    d.decode(want)
+    target = bytearray(len(want))
+
+    class Reenter:
+        def __init__(self, value, next_png=None):
+            self.value = value
+            self.next_png = next_png
+
+        def __int__(self):
+            expect_raises(RuntimeError, lambda: d.decode(target), "without open")
+            if self.next_png is not None:
+                d.open(self.next_png)
+            return self.value
+
+    for arg, value in (("stride", w), ("x", 0), ("y", 0)):
+        d.open(png)
+        target[0] ^= 255
+        d.decode(target, **{arg: Reenter(value)})
+        assert target == want
+    dot = pngio.PngEncoder().encode(b"\xff\xff", 1, 1)
+    d.open(png)
+    target[0] ^= 255
+    d.decode(target, stride=Reenter(w, dot))
+    assert target == want
+    pixel = bytearray(2)
+    d.decode(pixel)
+    assert pixel == b"\xff\xff"
+    print("argument conversion cannot take the current image and can open the next one")
+
+
+def check_bad_window_header(png):
+    broken = bytearray(png)
+    broken[png.find(b"IDAT") + 4] = 0
+    d = pngio.PngDecoder(reuse_window=True)
+    w, h = d.open(broken)
+    target = bytearray(w * h * 2)
+    gc.collect()
+    gc.disable()
+    try:
+        before = gc.mem_alloc()
+        expect_raises(ValueError, lambda: d.decode(target), "no zlib header")
+        growth = gc.mem_alloc() - before
+        assert growth < 4096, growth
+    finally:
+        gc.enable()
+    print("invalid zlib header kept no inflate window")
+
+
 def main():
     t0 = ticks()
     print("== 1. RGB565 out and back")
@@ -341,6 +393,8 @@ def main():
         os.remove(path)
     print("a path and a stream each open")
     if NATIVE:
+        check_decode_claim(good)
+        check_bad_window_header(good)
         check_window(good)
     print("pngio tests passed, %d ms" % (ticks() - t0))
 

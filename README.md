@@ -77,6 +77,7 @@ Native-order RGB565 into a writable buffer, with the image's top-left at
 `(x, y)` and rows `stride` pixels apart (default: the image's width). It reads
 8-bit grey, RGB, palette, grey with alpha and RGBA, and 1, 2 and 4-bit grey and
 palette. It refuses interlaced PNGs and 16-bit depth. One decode per `open()`.
+A decoder handles one decode at a time, so give each thread its own instance.
 
 The decoder can draw into a band. Pass the band's width as `stride` and
 place the image relative to the band's top-left. You can use negative

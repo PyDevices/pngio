@@ -89,6 +89,7 @@ class PngDecoder:
     without it raises OSError from `decode`.
 
     `width` and `height` are properties, valid after a successful `open`.
+    A decoder handles one decode at a time, so give each thread its own instance.
     """
 
     width: int
