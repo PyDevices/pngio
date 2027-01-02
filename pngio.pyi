@@ -96,7 +96,14 @@ class PngDecoder:
     height: int
     """Height in pixels of the image the last `open` accepted."""
 
-    def __init__(self) -> None: ...
+    def __init__(self, *, reuse_window: bool = False) -> None:
+        """Make a PNG decoder.
+
+        Args:
+            reuse_window: Keep one 32 KiB inflate window after the first
+                decode and reuse it for later decodes on this instance.
+                The window is freed when the decoder is collected.
+        """
     def open(self, source: str | bytes | bytearray | memoryview | object) -> tuple[int, int]:
         """Read a PNG's header and return its size.
 

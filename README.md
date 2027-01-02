@@ -98,6 +98,11 @@ alpha and RGBA, the `tRNS` table for palette, grey and RGB files that have one,
 and 255 for an opaque PNG. The same clipping applies to both buffers. Size
 `alpha` to cover the last pixel written using the target's stride.
 
+For repeated draws, create a `PngDecoder(reuse_window=True)` and use that
+instance for each `open()` and `decode()` pair. The first decode allocates
+a 32 KiB inflate window that stays with the decoder until it is collected.
+By default, each decode allocates and frees its own window.
+
 Bad arguments and bad data raise `ValueError`, saying what's wrong. A corrupt
 image is caught by its checksum. On a firmware without the `deflate` module,
 `decode()` raises `OSError`, because that's the inflater it uses.

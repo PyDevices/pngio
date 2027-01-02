@@ -130,6 +130,31 @@ def check_clip():
     print("clipped RGB565 and alpha match the full decode")
 
 
+def check_window(png):
+    d = pngio.PngDecoder(reuse_window=True)
+    w, h = d.open(png)
+    target = bytearray(w * h * 2)
+    gc.collect()
+    gc.disable()
+    try:
+        before = gc.mem_alloc()
+        d.decode(target)
+        window = gc.mem_alloc() - before
+        assert 32768 <= window < 32768 + 4096, window
+        expected = bytes(target)
+        before = gc.mem_alloc()
+        for _ in range(8):
+            target[0] ^= 255
+            d.open(png)
+            d.decode(target)
+            assert target == expected
+        growth = gc.mem_alloc() - before
+        assert growth < 4096, growth
+    finally:
+        gc.enable()
+    print("inflate window kept %d bytes; 8 subsequent decodes grew heap by %d bytes" % (window, growth))
+
+
 def main():
     t0 = ticks()
     print("== 1. RGB565 out and back")
@@ -315,7 +340,10 @@ def main():
     finally:
         os.remove(path)
     print("a path and a stream each open")
+    if NATIVE:
+        check_window(good)
     print("pngio tests passed, %d ms" % (ticks() - t0))
 
 
-main()
+if __name__ == "__main__":
+    main()

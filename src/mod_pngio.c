@@ -5,7 +5,7 @@
 //
 // The engine is pngio_core.c. Decoding inflates through MicroPython's own
 // uzlib (the `deflate` module's), one scanline at a time. On CPython,
-// omnipython-desktop's pngio.py gives the same API over Pillow.
+// omnipython-desktop's pngio.py uses Pillow.
 //
 // SPDX-License-Identifier: MIT
 
@@ -147,14 +147,22 @@ typedef struct {
     mp_obj_base_t base;
     mp_obj_t source;        // the PNG's bytes, held until decode()
     pngio_info_t info;
-    bool opened;
+    uint8_t *window;
+    bool opened, reuse_window;
 } pngio_decoder_obj_t;
 
 static mp_obj_t pngio_decoder_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *all_args) {
-    mp_arg_check_num(n_args, n_kw, 0, 0, false);
+    enum { ARG_reuse_window };
+    PNGIO_ARG_TABLE mp_arg_t allowed[] = {
+        { MP_QSTR_reuse_window, MP_ARG_KW_ONLY | MP_ARG_BOOL, { .u_bool = false } },
+    };
+    mp_arg_val_t a[MP_ARRAY_SIZE(allowed)];
+    mp_arg_parse_all_kw_array(n_args, n_kw, all_args, MP_ARRAY_SIZE(allowed), allowed, a);
     pngio_decoder_obj_t *self = mp_obj_malloc(pngio_decoder_obj_t, type);
     self->source = mp_const_none;
+    self->window = NULL;
     self->opened = false;
+    self->reuse_window = a[ARG_reuse_window].u_bool;
     return MP_OBJ_FROM_PTR(self);
 }
 
@@ -196,6 +204,8 @@ static mp_obj_t pngio_decoder_open(mp_obj_t self_in, mp_obj_t source) {
 static MP_DEFINE_CONST_FUN_OBJ_2(pngio_decoder_open_obj, pngio_decoder_open);
 
 #if MICROPY_PY_DEFLATE
+#define PNGIO_WINDOW_SIZE 32768
+
 // The decompressor and where it is in the PNG's chunks, together: uzlib hands
 // its source callback only source_read_data, and the callback has to move
 // the decompressor's source on to the next IDAT.
@@ -359,12 +369,20 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
     }
     #endif
     const size_t line = 1 + info->rowbytes;
-    uint8_t *window = m_new(uint8_t, 32768);
     uint8_t *rows = m_new(uint8_t, 2 * line);
+    uint8_t *window = self->window;
+    if (window == NULL) {
+        window = m_new(uint8_t, PNGIO_WINDOW_SIZE);
+        if (self->reuse_window) {
+            self->window = window;
+        }
+    }
     uint8_t *cur = rows, *prev = rows + line;
     memset(prev, 0, line);
     if (why == NULL) {
-        uzlib_uncompress_init(&z->d, window, 32768);
+        // A malformed stream can reference unwritten history in uzlib.
+        memset(window, 0, PNGIO_WINDOW_SIZE);
+        uzlib_uncompress_init(&z->d, window, PNGIO_WINDOW_SIZE);
         uint16_t *out = (uint16_t *)dst.buf;
         for (uint32_t r = 0; r < info->height && why == NULL; r++) {
             why = pngio_inflate(z, cur, line);
@@ -391,7 +409,9 @@ static mp_obj_t pngio_decoder_decode(size_t n_args, const mp_obj_t *pos, mp_map_
         }
     }
     m_del(uint8_t, rows, 2 * line);
-    m_del(uint8_t, window, 32768);
+    if (!self->reuse_window) {
+        m_del(uint8_t, window, PNGIO_WINDOW_SIZE);
+    }
     m_del_obj(pngio_inflate_t, z);
     self->opened = false;
     self->source = mp_const_none;
