@@ -16,7 +16,7 @@ omip.install("pngio")
 `omip` installs the native `.mpy` that fits your board. Run
 `mip.install("github:PyDevices/omnipython/lib/omip.py")` once to put it on the
 board. Plain `mip` can't choose a native file. On a desktop,
-`pip install omnipython-desktop` provides PNG encoding and decoding over Pillow.
+`pip install omnipython-desktop` gives the same API over Pillow.
 
 See [pngio in the native module catalogue](https://pydevices.github.io/native-modules/#pngio)
 for the boards and platforms it has been tested on.
@@ -78,7 +78,7 @@ Native-order RGB565 into a writable buffer, with the image's top-left at
 8-bit grey, RGB, palette, grey with alpha and RGBA, and 1, 2 and 4-bit grey and
 palette. It refuses interlaced PNGs and 16-bit depth. One decode per `open()`.
 
-The C decoder can draw into a band. Pass the band's width as `stride` and
+The decoder can draw into a band. Pass the band's width as `stride` and
 place the image relative to the band's top-left. You can use negative
 coordinates. The decoder writes only pixels inside the target, including any
 complete pixels in a partial last row.
@@ -99,9 +99,10 @@ and 255 for an opaque PNG. The same clipping applies to both buffers. Size
 `alpha` to cover the last pixel written using the target's stride.
 
 For repeated draws, create a `PngDecoder(reuse_window=True)` and use that
-instance for each `open()` and `decode()` pair. The first decode allocates
-a 32 KiB inflate window that stays with the decoder until it is collected.
-By default, each decode allocates and frees its own window.
+instance for each `open()` and `decode()` pair. In firmware and the native
+module, the first decode allocates a 32 KiB inflate window that stays with the
+decoder until it is collected. By default, each decode allocates and frees its
+own window.
 
 Bad arguments and bad data raise `ValueError`, saying what's wrong. A corrupt
 image is caught by its checksum. On a firmware without the `deflate` module,

@@ -10,7 +10,7 @@ window rather than the whole image. A 480x270 screen of flat panels encodes to
 under 5 KB.
 
 The same code runs on every MicroPython port. On CPython, the `pngio` module
-in the desktop package uses Pillow.
+in the desktop package gives the same API over Pillow.
 """
 
 __revision__: str
